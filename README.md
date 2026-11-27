@@ -1,6 +1,34 @@
 # receiptor
 A parser for brazillian NFe written in Python
 
+## Usage
+
+Run `receiptor` (or `receiptor.py`) directly in a folder of PDF receipts—no shell loop required:
+
+```bash
+# Process all *.pdf files in the current directory (generates <name>.csv and <name>.txt)
+receiptor
+
+# Process all *.pdf files in a specific directory or explicit list of PDFs
+receiptor path/to/receipts/
+receiptor nota1.pdf nota2.pdf
+
+# Write all outputs into a dedicated folder
+receiptor --output-dir output/
+
+# Single PDF with a custom CSV path (writes custom.csv and custom.txt)
+receiptor nota.pdf -o custom.csv
+
+# Quiet mode: show only failures and the final summary
+receiptor --quiet
+```
+
+For each PDF, `receiptor` writes:
+- `<name>.csv` — extracted items (`;` delimiter, UTF-8 with BOM).
+- `<name>.txt` — verification report, extraction/validation log, and full item table.
+
+After extracting each file, `receiptor` automatically verifies the CSV against the PDF's consolidated `Qtd. total de itens` and `Valor total R$` / `Valor a pagar R$`, printing a compact `[OK]` / `[FAIL]` line per receipt and an end-of-run summary listing any issues detected (exiting with status `1` if any receipt fails).
+
 ## Testing
 
 This project uses `pytest` — a popular Python testing library. Tests live in the `tests/` folder and are split into three groups:

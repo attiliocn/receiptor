@@ -15,16 +15,18 @@ Usage:
     python extract_items_simple.py input.pdf --output custom_name.csv --quiet
 """
 
-import re
 import argparse
+import contextlib
+import io
+import re
 import sys
 from dataclasses import dataclass, field
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Union
 import pdfplumber
 import pandas as pd
 import numpy as np
-from typing import Dict, List, Optional, Union
 
 
 # Global flag for quiet mode
@@ -473,13 +475,31 @@ def verify_csv_against_pdf(
     )
 
 
-def process_receipt(pdf_path: str, output_file: str = "items.csv") -> pd.DataFrame:
+@dataclass
+class FileProcessingResult:
+    """Result of processing, writing reports, and verifying a single PDF receipt."""
+
+    pdf_path: Path
+    csv_path: Path
+    txt_path: Path
+    item_count: int
+    verification: Optional[VerificationResult]
+    passed: bool
+    errors: List[str] = field(default_factory=list)
+
+
+def process_receipt(
+    pdf_path: str,
+    output_file: str = "items.csv",
+    validate: bool = True,
+) -> pd.DataFrame:
     """
     Main processing function for receipt extraction.
     
     Args:
         pdf_path: Path to the PDF receipt file
         output_file: Output filename for CSV
+        validate: Whether to print the data validation report
         
     Returns:
         DataFrame with items
@@ -498,7 +518,7 @@ def process_receipt(pdf_path: str, output_file: str = "items.csv") -> pd.DataFra
     df = create_dataframe(items)
     
     # Step 4: Validate data
-    if not df.empty:
+    if validate and not df.empty:
         validate_dataframe(df)
     
     # Step 5: Save to CSV
@@ -512,7 +532,226 @@ def process_receipt(pdf_path: str, output_file: str = "items.csv") -> pd.DataFra
     return df
 
 
-def parse_arguments():
+def _format_verification_section(verification: Optional[VerificationResult], errors: List[str]) -> str:
+    """Format a human-readable verification block for the per-receipt .txt report."""
+    lines = [
+        "=" * 70,
+        "VERIFICATION REPORT",
+        "=" * 70,
+    ]
+    if verification is None:
+        lines.append("Status: FAILED")
+    else:
+        status = "PASSED" if verification.passed else "FAILED"
+        pdf_count = str(verification.pdf_item_count) if verification.pdf_item_count is not None else "N/A"
+        pdf_total = (
+            f"R$ {verification.pdf_total_value:.2f}"
+            if verification.pdf_total_value is not None
+            else "N/A"
+        )
+        lines.append(f"Status: {status}")
+        lines.append(f"Items:  CSV={verification.csv_item_count}, PDF={pdf_count}")
+        lines.append(f"Total:  CSV=R$ {verification.csv_total_value:.2f}, PDF={pdf_total}")
+        if verification.value_difference is not None:
+            lines.append(f"Diff:   R$ {verification.value_difference:+.2f}")
+
+    if errors:
+        lines.append("Errors:")
+        for err in errors:
+            lines.append(f"  - {err}")
+
+    lines.append("=" * 70)
+    return "\n".join(lines) + "\n"
+
+
+def process_receipt_with_report(
+    pdf_path: Union[str, Path],
+    csv_path: Union[str, Path],
+    txt_path: Union[str, Path],
+    validate: bool = True,
+    value_tolerance: float = 0.02,
+) -> FileProcessingResult:
+    """
+    Process a single PDF receipt, write its CSV and detailed TXT report,
+    and verify the extracted CSV against the PDF's summary totals.
+    """
+    pdf_file = Path(pdf_path)
+    csv_file = Path(csv_path)
+    txt_file = Path(txt_path)
+
+    csv_file.parent.mkdir(parents=True, exist_ok=True)
+    txt_file.parent.mkdir(parents=True, exist_ok=True)
+
+    log_buffer = io.StringIO()
+    errors: List[str] = []
+    verification: Optional[VerificationResult] = None
+    df = pd.DataFrame()
+
+    try:
+        with contextlib.redirect_stdout(log_buffer):
+            print("[INFO] Starting receipt extraction script")
+            print(f"[INFO] Input file: {pdf_file}")
+            print(f"[INFO] Output CSV: {csv_file}")
+            print(f"[INFO] Output TXT: {txt_file}")
+
+            df = process_receipt(
+                pdf_path=str(pdf_file),
+                output_file=str(csv_file),
+                validate=validate,
+            )
+
+            if not df.empty:
+                print("\n" + "=" * 70)
+                print("ALL EXTRACTED ITEMS")
+                print("=" * 70)
+                print(df.to_string(index=False))
+
+                verification = verify_csv_against_pdf(
+                    csv_file,
+                    pdf_file,
+                    value_tolerance=value_tolerance,
+                )
+                errors.extend(verification.errors)
+            else:
+                pdf_text = extract_text_from_pdf(str(pdf_file))
+                summary = extract_receipt_summary(pdf_text)
+                pdf_item_count = summary["total_items"]
+                pdf_total_value = summary["total_value"]
+                errors.append("No items were extracted from the receipt")
+                if pdf_item_count is not None:
+                    errors.append(
+                        f"Item count mismatch: CSV has 0, PDF reports {pdf_item_count}"
+                    )
+                value_difference = (
+                    round(0.0 - pdf_total_value, 2)
+                    if pdf_total_value is not None
+                    else None
+                )
+                verification = VerificationResult(
+                    passed=False,
+                    pdf_item_count=pdf_item_count,
+                    csv_item_count=0,
+                    item_count_match=(pdf_item_count == 0),
+                    pdf_total_value=pdf_total_value,
+                    csv_total_value=0.0,
+                    total_value_match=False,
+                    value_difference=value_difference,
+                    errors=list(errors),
+                )
+    except Exception as exc:
+        errors.append(f"Failed to process receipt: {exc}")
+
+    passed = verification is not None and verification.passed and len(errors) == 0
+
+    report_parts = [
+        _format_verification_section(verification, errors),
+        log_buffer.getvalue(),
+    ]
+    txt_file.write_text("\n".join(report_parts), encoding="utf-8")
+
+    return FileProcessingResult(
+        pdf_path=pdf_file,
+        csv_path=csv_file,
+        txt_path=txt_file,
+        item_count=len(df),
+        verification=verification,
+        passed=passed,
+        errors=errors,
+    )
+
+
+def resolve_pdf_inputs(inputs: Sequence[str], cwd: Optional[Path] = None) -> List[Path]:
+    """
+    Resolve CLI input paths into a deduplicated list of PDF files.
+
+    - Empty inputs: all *.pdf files in cwd (sorted by name).
+    - Directory input: all *.pdf files directly inside that directory (sorted by name).
+    - File input: validated to exist and have a .pdf suffix.
+    """
+    base_dir = cwd if cwd is not None else Path.cwd()
+    pdf_files: List[Path] = []
+    seen: set[Path] = set()
+
+    def _add_pdf(path: Path) -> None:
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            pdf_files.append(path)
+
+    if not inputs:
+        candidates = sorted(
+            (p for p in base_dir.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+            key=lambda p: p.name.lower(),
+        )
+        if not candidates:
+            raise FileNotFoundError(f"No PDF files found in current directory: {base_dir}")
+        for candidate in candidates:
+            _add_pdf(candidate)
+        return pdf_files
+
+    for raw in inputs:
+        path = Path(raw)
+        if not path.exists():
+            raise FileNotFoundError(f"Input file not found: {raw}")
+        if path.is_dir():
+            candidates = sorted(
+                (p for p in path.iterdir() if p.is_file() and p.suffix.lower() == ".pdf"),
+                key=lambda p: p.name.lower(),
+            )
+            if not candidates:
+                raise FileNotFoundError(f"No PDF files found in directory: {raw}")
+            for candidate in candidates:
+                _add_pdf(candidate)
+        else:
+            if path.suffix.lower() != ".pdf":
+                raise ValueError(f"Input file must be a PDF file: {raw}")
+            _add_pdf(path)
+
+    return pdf_files
+
+
+def format_file_status(result: FileProcessingResult) -> str:
+    """Format a concise per-file terminal status line (plus indented errors if failed)."""
+    tag = "[OK]  " if result.passed else "[FAIL]"
+    v = result.verification
+    if v is not None:
+        pdf_count = str(v.pdf_item_count) if v.pdf_item_count is not None else "?"
+        pdf_total = f"R$ {v.pdf_total_value:.2f}" if v.pdf_total_value is not None else "N/A"
+        diff_part = ""
+        if v.value_difference is not None and not v.total_value_match:
+            diff_part = f" (diff: R$ {v.value_difference:+.2f})"
+        metrics = f"items: {v.csv_item_count}/{pdf_count} | total: R$ {v.csv_total_value:.2f} / {pdf_total}{diff_part}"
+    else:
+        metrics = "processing error"
+
+    lines = [f"{tag} {result.pdf_path.name} -> {metrics}"]
+    if not result.passed:
+        for err in result.errors:
+            lines.append(f"       - {err}")
+    return "\n".join(lines)
+
+
+def format_batch_summary(results: Sequence[FileProcessingResult]) -> str:
+    """Format an end-of-run summary highlighting all failed/problematic files."""
+    total = len(results)
+    failed = [r for r in results if not r.passed]
+    ok_count = total - len(failed)
+
+    lines = [
+        "",
+        "=" * 70,
+        f"SUMMARY: {ok_count} OK, {len(failed)} FAILED ({total} total)",
+        "=" * 70,
+    ]
+    if failed:
+        lines.append("Issues detected:")
+        for res in failed:
+            reason = "; ".join(res.errors) if res.errors else "Unknown failure"
+            lines.append(f"  - {res.pdf_path.name}: {reason}")
+    return "\n".join(lines)
+
+
+def parse_arguments(argv: Optional[Sequence[str]] = None):
     """
     Parse command line arguments.
     
@@ -520,40 +759,52 @@ def parse_arguments():
         Parsed arguments namespace
     """
     parser = argparse.ArgumentParser(
-        description='Extract item data from Brazilian supermarket receipts (NFCe) in PDF format.',
+        description=(
+            'Extract item data from Brazilian supermarket receipts (NFCe) in PDF format, '
+            'writing .csv and .txt report files and verifying extracted counts and totals.'
+        ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  %(prog)s receipt.pdf
-  %(prog)s receipt.pdf -o items_output.csv
-  %(prog)s receipt.pdf --output items.csv --quiet
-  %(prog)s /path/to/receipts/receipt_001.pdf -o output.csv
+  %(prog)s                                # process all *.pdf in current directory
+  %(prog)s receipts_dir/                  # process all *.pdf in a directory
+  %(prog)s receipt.pdf                    # writes receipt.csv and receipt.txt
+  %(prog)s receipt.pdf -o custom.csv      # writes custom.csv and custom.txt
+  %(prog)s --output-dir out/              # save all .csv and .txt files into out/
+  %(prog)s --quiet                        # only show failures and summary
         """
     )
     
     parser.add_argument(
-        'input_pdf',
-        type=str,
-        help='Path to the input PDF receipt file'
+        'inputs',
+        nargs='*',
+        help='Input PDF file(s) or directory(ies). Defaults to all *.pdf files in the current directory.'
     )
     
     parser.add_argument(
         '-o', '--output',
         type=str,
-        default='items.csv',
-        help='Output CSV filename (default: items.csv)'
+        default=None,
+        help='Output CSV filename (single input PDF only; writes matching .txt report alongside)'
+    )
+    
+    parser.add_argument(
+        '--output-dir',
+        type=str,
+        default=None,
+        help='Directory where generated .csv and .txt files are written (default: alongside each PDF)'
     )
     
     parser.add_argument(
         '-q', '--quiet',
         action='store_true',
-        help='Suppress verbose output (only show errors and final summary)'
+        help='Suppress per-file [OK] lines (only show failures and final summary)'
     )
     
     parser.add_argument(
         '--no-validation',
         action='store_true',
-        help='Skip data validation report'
+        help='Skip data validation report inside the .txt output'
     )
     
     parser.add_argument(
@@ -562,86 +813,64 @@ Examples:
         version='%(prog)s 1.0.0'
     )
     
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
-def main():
+def main(argv: Optional[Sequence[str]] = None):
     """
     Main function for CLI execution.
     """
-    # Parse command line arguments
-    args = parse_arguments()
-    
-    # Validate input file exists
-    input_path = Path(args.input_pdf)
-    if not input_path.exists():
-        print(f"[ERROR] Input file not found: {args.input_pdf}", file=sys.stderr)
+    args = parse_arguments(argv)
+
+    if args.output and args.output_dir:
+        print("[ERROR] Cannot use --output (-o) and --output-dir together", file=sys.stderr)
         sys.exit(1)
-    
-    if not input_path.suffix.lower() == '.pdf':
-        print(f"[ERROR] Input file must be a PDF file", file=sys.stderr)
-        sys.exit(1)
-    
-    # Set output path
-    output_path = Path(args.output)
-    
-    # Display startup message
-    if not args.quiet:
-        print("[INFO] Starting receipt extraction script")
-        print(f"[INFO] Input file: {input_path}")
-        print(f"[INFO] Output file: {output_path}")
-    
-    # Process the receipt
+
     try:
-        if not args.quiet:
-            print("[INFO] Calling process_receipt function")
-        
-        items_dataframe = process_receipt(
-            pdf_path=str(input_path),
-            output_file=str(output_path)
-        )
-        
-        # Display results
-        if not items_dataframe.empty:
-            if not args.quiet:
-                print("\n" + "="*70)
-                print("FIRST ITEM VERIFICATION")
-                print("="*70)
-                first_item = items_dataframe.iloc[0]
-                print(f"Item name:       {first_item['item_name']} (type: {type(first_item['item_name']).__name__})")
-                print(f"Quantity (str):  {first_item['quantity']} (type: {type(first_item['quantity']).__name__})")
-                print(f"Unit:            {first_item['unit']} (type: {type(first_item['unit']).__name__})")
-                print(f"Unit price (str): {first_item['unit_price']} (type: {type(first_item['unit_price']).__name__})")
-                print(f"Quantity (float): {first_item['quantity_float']} (type: {type(first_item['quantity_float']).__name__})")
-                print(f"Unit price (float): {first_item['unit_price_float']} (type: {type(first_item['unit_price_float']).__name__})")
-                
-                print("\n" + "="*70)
-                print("ALL EXTRACTED ITEMS")
-                print("="*70)
-                print(items_dataframe.to_string(index=False))
-            
-            # Always show summary
-            print(f"\n[SUCCESS] Extracted {len(items_dataframe)} items")
-            
-            if 'unit_price_float' in items_dataframe.columns:
-                valid_items = items_dataframe.dropna(subset=['quantity_float', 'unit_price_float'])
-                if not valid_items.empty:
-                    total_value = (valid_items['quantity_float'] * valid_items['unit_price_float']).sum()
-                    print(f"[INFO] Total value: R$ {total_value:.2f}")
-            
-            print(f"[INFO] Data saved to: {output_path}")
-        else:
-            print("[WARNING] No items were extracted from the receipt", file=sys.stderr)
-            sys.exit(1)
-        
-        if not args.quiet:
-            print("\n[SUCCESS] Script execution completed!")
-        
-        sys.exit(0)
-        
-    except Exception as e:
-        print(f"[ERROR] Failed to process receipt: {str(e)}", file=sys.stderr)
+        pdf_files = resolve_pdf_inputs(args.inputs)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
         sys.exit(1)
+
+    if args.output and len(pdf_files) != 1:
+        print(
+            "[ERROR] --output (-o) can only be used with a single input PDF; use --output-dir for multiple files",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    output_dir = Path(args.output_dir) if args.output_dir else None
+
+    if not args.quiet:
+        print(f"[INFO] Processing {len(pdf_files)} PDF file(s)...")
+
+    results: List[FileProcessingResult] = []
+    for pdf_path in pdf_files:
+        if args.output:
+            csv_path = Path(args.output)
+            txt_path = csv_path.with_suffix(".txt")
+        elif output_dir is not None:
+            csv_path = output_dir / pdf_path.with_suffix(".csv").name
+            txt_path = output_dir / pdf_path.with_suffix(".txt").name
+        else:
+            csv_path = pdf_path.with_suffix(".csv")
+            txt_path = pdf_path.with_suffix(".txt")
+
+        res = process_receipt_with_report(
+            pdf_path=pdf_path,
+            csv_path=csv_path,
+            txt_path=txt_path,
+            validate=not args.no_validation,
+        )
+        results.append(res)
+
+        if not res.passed or not args.quiet:
+            print(format_file_status(res))
+
+    print(format_batch_summary(results))
+
+    all_passed = all(r.passed for r in results)
+    sys.exit(0 if all_passed else 1)
 
 
 # ============================================================================
