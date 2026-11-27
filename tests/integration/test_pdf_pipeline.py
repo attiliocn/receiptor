@@ -5,7 +5,12 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from receiptor import extract_text_from_pdf, process_receipt
+from receiptor import (
+    extract_receipt_summary,
+    extract_text_from_pdf,
+    process_receipt,
+    verify_csv_against_pdf,
+)
 
 
 @pytest.mark.integration
@@ -55,5 +60,49 @@ def test_has_comma_prod_name(fixtures_dir: Path, temp_output_csv: Path) -> None:
 
     raw = temp_output_csv.read_text(encoding="utf-8-sig")
     assert raw.startswith("item_name;"), "Output CSV does not have semicolon delimiter"
+
+
+@pytest.mark.integration
+def test_verify_csv_against_pdf_passes_for_baseline(fixtures_dir: Path, temp_output_csv: Path) -> None:
+    pdf_path = fixtures_dir / "pdfs" / "paraiso_baseline.pdf"
+
+    process_receipt(str(pdf_path), str(temp_output_csv))
+    result = verify_csv_against_pdf(temp_output_csv, pdf_path)
+
+    assert result.passed is True
+    assert result.pdf_item_count == 6
+    assert result.csv_item_count == 6
+    assert result.pdf_total_value == pytest.approx(46.60)
+    assert result.csv_total_value == pytest.approx(46.60)
+    assert result.errors == []
+
+
+@pytest.mark.integration
+def test_verify_csv_against_pdf_detects_incomplete_csv(fixtures_dir: Path, temp_output_csv: Path) -> None:
+    pdf_path = fixtures_dir / "pdfs" / "paraiso_baseline.pdf"
+
+    df = process_receipt(str(pdf_path), str(temp_output_csv))
+    df.iloc[:-1].to_csv(temp_output_csv, index=False, encoding="utf-8-sig", sep=";")
+
+    result = verify_csv_against_pdf(temp_output_csv, pdf_path)
+
+    assert result.passed is False
+    assert result.item_count_match is False
+    assert result.total_value_match is False
+    assert result.csv_item_count == result.pdf_item_count - 1
+
+
+@pytest.mark.integration
+def test_extract_receipt_summary_rede_krill_without_valor_total_line(fixtures_dir: Path) -> None:
+    pdf_path = fixtures_dir / "pdfs" / "rede_krill.pdf"
+
+    text = extract_text_from_pdf(str(pdf_path))
+    summary = extract_receipt_summary(text)
+
+    assert summary["total_items"] == 43
+    assert summary["valor_total"] is None
+    assert summary["valor_a_pagar"] == pytest.approx(584.42)
+    assert summary["total_value"] == pytest.approx(584.42)
+
 
 

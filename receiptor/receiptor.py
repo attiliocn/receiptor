@@ -18,11 +18,13 @@ Usage:
 import re
 import argparse
 import sys
+from dataclasses import dataclass, field
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 import pdfplumber
 import pandas as pd
 import numpy as np
-from typing import List, Dict
+from typing import Dict, List, Optional, Union
 
 
 # Global flag for quiet mode
@@ -262,6 +264,213 @@ def save_to_csv(df: pd.DataFrame, output_file: str = "items.csv", delimiter: str
     print(f"[INFO] Saving data to {output_file}")
     df.to_csv(output_file, index=False, encoding='utf-8-sig', sep=delimiter)
     print(f"[SUCCESS] Data saved successfully")
+
+
+@dataclass
+class VerificationResult:
+    """Result of verifying an extracted CSV against its source PDF receipt."""
+
+    passed: bool
+    pdf_item_count: Optional[int]
+    csv_item_count: int
+    item_count_match: bool
+    pdf_total_value: Optional[float]
+    csv_total_value: float
+    total_value_match: bool
+    value_difference: Optional[float]
+    errors: List[str] = field(default_factory=list)
+
+
+def extract_receipt_summary(text: str) -> Dict[str, Optional[Union[int, float]]]:
+    """
+    Extract consolidated summary fields from NFCe receipt text.
+
+    Extracts:
+    - total_items: from "Qtd. total de itens"
+    - valor_total: from "Valor total R$" (present when discounts apply)
+    - valor_a_pagar: from "Valor a pagar R$"
+    - total_value: gross expected total (uses "Valor total R$" when present,
+      falling back to "Valor a pagar R$" when no discount section exists)
+
+    Args:
+        text: Extracted receipt text content
+
+    Returns:
+        Dictionary with consolidated summary values (None when not found)
+    """
+    item_count_match = re.search(
+        r"Qtd\.?\s+total\s+de\s+itens\s*:?\s*(\d+)",
+        text,
+        re.IGNORECASE,
+    )
+    total_items = int(item_count_match.group(1)) if item_count_match else None
+
+    valor_total_match = re.search(
+        r"Valor\s+total\s+R\$\s*:?\s*([\d.,]+)",
+        text,
+        re.IGNORECASE,
+    )
+    valor_total: Optional[float] = None
+    if valor_total_match:
+        parsed = convert_to_float(valor_total_match.group(1))
+        if not np.isnan(parsed):
+            valor_total = parsed
+
+    valor_a_pagar_match = re.search(
+        r"Valor\s+a\s+pagar\s+R\$\s*:?\s*([\d.,]+)",
+        text,
+        re.IGNORECASE,
+    )
+    valor_a_pagar: Optional[float] = None
+    if valor_a_pagar_match:
+        parsed = convert_to_float(valor_a_pagar_match.group(1))
+        if not np.isnan(parsed):
+            valor_a_pagar = parsed
+
+    total_value = valor_total if valor_total is not None else valor_a_pagar
+
+    print_verbose(
+        f"[INFO] PDF summary: total_items={total_items}, total_value={total_value}"
+    )
+    return {
+        "total_items": total_items,
+        "total_value": total_value,
+        "valor_total": valor_total,
+        "valor_a_pagar": valor_a_pagar,
+    }
+
+
+def _compute_csv_total_value(df: pd.DataFrame) -> tuple[float, int]:
+    """
+    Compute gross total value from a receipt CSV DataFrame.
+
+    Each item line total is rounded to 2 decimal places (commercial half-up)
+    before summing, matching NFCe item total rounding.
+
+    Returns:
+        Tuple of (total_value, invalid_row_count)
+    """
+    if df.empty:
+        return 0.0, 0
+
+    if "quantity_float" in df.columns and "unit_price_float" in df.columns:
+        quantities = pd.to_numeric(df["quantity_float"], errors="coerce")
+        unit_prices = pd.to_numeric(df["unit_price_float"], errors="coerce")
+    elif "quantity" in df.columns and "unit_price" in df.columns:
+        quantities = df["quantity"].astype(str).apply(convert_to_float)
+        unit_prices = df["unit_price"].astype(str).apply(convert_to_float)
+    else:
+        raise ValueError(
+            "CSV must contain 'quantity_float'/'unit_price_float' or 'quantity'/'unit_price' columns"
+        )
+
+    valid_mask = quantities.notna() & unit_prices.notna()
+    invalid_rows = int((~valid_mask).sum())
+
+    total = Decimal("0.00")
+    for qty, price in zip(quantities[valid_mask], unit_prices[valid_mask]):
+        line_total = (Decimal(str(qty)) * Decimal(str(price))).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        total += line_total
+
+    return float(total), invalid_rows
+
+
+def verify_csv_against_pdf(
+    csv_path: Union[str, Path],
+    pdf_path: Union[str, Path],
+    delimiter: str = ";",
+    value_tolerance: float = 0.02,
+) -> VerificationResult:
+    """
+    Verify an extracted CSV file against consolidated totals in the source PDF.
+
+    Checks:
+    1. Row count in CSV matches "Qtd. total de itens" in the PDF.
+    2. Sum of per-item totals in CSV matches "Valor total R$" (or "Valor a pagar R$"
+       when no discount line is present) in the PDF within value_tolerance.
+    3. No rows have invalid/missing numeric quantity or unit_price values.
+
+    Args:
+        csv_path: Path to the generated CSV file
+        pdf_path: Path to the original PDF receipt file
+        delimiter: CSV column delimiter (default: ";")
+        value_tolerance: Allowed absolute difference in R$ for rounding (default: 0.02)
+
+    Returns:
+        VerificationResult with match flags, extracted totals, and error messages
+    """
+    csv_file = Path(csv_path)
+    pdf_file = Path(pdf_path)
+
+    if not csv_file.exists():
+        raise FileNotFoundError(f"CSV file not found: {csv_file}")
+    if not pdf_file.exists():
+        raise FileNotFoundError(f"PDF file not found: {pdf_file}")
+
+    pdf_text = extract_text_from_pdf(str(pdf_file))
+    summary = extract_receipt_summary(pdf_text)
+    pdf_item_count = summary["total_items"]
+    pdf_total_value = summary["total_value"]
+
+    errors: List[str] = []
+
+    try:
+        df = pd.read_csv(csv_file, sep=delimiter, encoding="utf-8-sig")
+    except pd.errors.EmptyDataError:
+        df = pd.DataFrame()
+
+    csv_item_count = len(df)
+    csv_total_value = 0.0
+    invalid_rows = 0
+
+    try:
+        csv_total_value, invalid_rows = _compute_csv_total_value(df)
+    except ValueError as exc:
+        errors.append(str(exc))
+
+    if invalid_rows > 0:
+        errors.append(
+            f"CSV contains {invalid_rows} row(s) with invalid quantity or unit_price values"
+        )
+
+    if pdf_item_count is None:
+        item_count_match = False
+        errors.append("Could not find 'Qtd. total de itens' in PDF")
+    else:
+        item_count_match = csv_item_count == pdf_item_count
+        if not item_count_match:
+            errors.append(
+                f"Item count mismatch: CSV has {csv_item_count}, PDF reports {pdf_item_count}"
+            )
+
+    if pdf_total_value is None:
+        total_value_match = False
+        value_difference = None
+        errors.append("Could not find 'Valor total R$' or 'Valor a pagar R$' in PDF")
+    else:
+        value_difference = round(csv_total_value - pdf_total_value, 2)
+        total_value_match = abs(value_difference) <= value_tolerance
+        if not total_value_match:
+            errors.append(
+                f"Total value mismatch: CSV sums to R$ {csv_total_value:.2f}, "
+                f"PDF reports R$ {pdf_total_value:.2f} (diff: R$ {value_difference:+.2f})"
+            )
+
+    passed = item_count_match and total_value_match and len(errors) == 0
+
+    return VerificationResult(
+        passed=passed,
+        pdf_item_count=pdf_item_count,
+        csv_item_count=csv_item_count,
+        item_count_match=item_count_match,
+        pdf_total_value=pdf_total_value,
+        csv_total_value=csv_total_value,
+        total_value_match=total_value_match,
+        value_difference=value_difference,
+        errors=errors,
+    )
 
 
 def process_receipt(pdf_path: str, output_file: str = "items.csv") -> pd.DataFrame:

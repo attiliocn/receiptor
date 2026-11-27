@@ -39,6 +39,16 @@
         "minimum_items": 1
       },
       "notes": "The parser extract the fields as expected, but product names that have commas will cause a error when splitting the columns in Excel because the comma is not escaped"
+    },
+    {
+      "id": "rede_krill",
+      "path": "tests/fixtures/pdfs/rede_krill.pdf",
+      "type": "pdf",
+      "expected": {
+        "status": "known_issue",
+        "minimum_items": 43
+      },
+      "notes": "Most item names contain lowercase unit suffixes (e.g. 1kg, 500g, 220ml), causing extraction to miss 39 of 43 items; also omits 'Valor total R$' and only prints 'Valor a pagar R$'"
     }
   ]
 }

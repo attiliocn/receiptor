@@ -1,9 +1,11 @@
 """Receiptor package exports."""
 
 from .receiptor import (
+    VerificationResult,
     convert_to_float,
     create_dataframe,
     extract_items,
+    extract_receipt_summary,
     extract_text_from_pdf,
     main,
     parse_arguments,
@@ -11,12 +13,15 @@ from .receiptor import (
     process_receipt,
     save_to_csv,
     validate_dataframe,
+    verify_csv_against_pdf,
 )
 
 __all__ = [
+    "VerificationResult",
     "convert_to_float",
     "create_dataframe",
     "extract_items",
+    "extract_receipt_summary",
     "extract_text_from_pdf",
     "main",
     "parse_arguments",
@@ -24,4 +29,5 @@ __all__ = [
     "process_receipt",
     "save_to_csv",
     "validate_dataframe",
+    "verify_csv_against_pdf",
 ]
