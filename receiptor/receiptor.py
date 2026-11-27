@@ -70,9 +70,22 @@ def extract_text_from_pdf(pdf_path: str) -> str:
     return text_content
 
 
+_QTDE_LINE_RE = re.compile(
+    r"^\s*Qtde\.:\s*([\d,\.]+)\s+UN:\s*([A-Za-z0-9]+)\s+Vl\.\s+Unit\.:\s*([\d,\.]+)"
+)
+_VL_TOTAL_SUFFIX_RE = re.compile(r"\s+Vl\.\s+Total\s*$")
+_CODIGO_BLOCK_RE = re.compile(r"\(Código:[^)]*\)")
+
+
 def extract_items(text: str) -> List[Dict[str, str]]:
     """
     Extract items with only: name, quantity, unit, unit price.
+
+    Uses the fixed SEFAZ NFCe template anchors instead of whitelisting
+    product-name characters:
+    - Each item block begins on a line ending with "Vl. Total"
+    - Continuation lines (when long names or "(Código: ...)" wrap) are joined
+    - Each item block ends on a "Qtde.: ... UN: ... Vl. Unit.: ..." line
     
     Args:
         text: Receipt text content
@@ -82,29 +95,41 @@ def extract_items(text: str) -> List[Dict[str, str]]:
     """
     print_verbose("[INFO] Extracting items from receipt")
     
-    items = []
-    
-    # Pattern to match:
-    # ITEM NAME (Código: ... ) Vl. Total
-    # Qtde.:XXX UN: YY Vl. Unit.: ZZ,ZZ ...
-    # Note: Unit can be UN, KG, or UN0001, UN0002, etc.
-    
-    item_pattern = r'(?:^|\n)([A-Za-z][A-Za-z0-9 /\.,%]+?)\s+\(Código:.*?\)\s+Vl\.\s+Total\s*\n\s*Qtde\.:([\d,\.]+)\s+UN:\s*([A-Z0-9]+)\s+Vl\.\s+Unit\.:\s*([\d,\.]+)'
-    
-    matches = re.finditer(item_pattern, text, re.MULTILINE)
-    
-    item_count = 0
-    for match in matches:
-        item_count += 1
-        item = {
-            'item_name': match.group(1).strip(),
-            'quantity': match.group(2).strip(),
-            'unit': match.group(3).strip(),
-            'unit_price': match.group(4).strip()
-        }
-        items.append(item)
-        print_verbose(f"[INFO] Item {item_count}: {item['item_name'][:50]}")
-    
+    items: List[Dict[str, str]] = []
+    header_lines: Optional[List[str]] = None
+
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+
+        qtde_match = _QTDE_LINE_RE.match(line)
+        if qtde_match:
+            if header_lines is not None:
+                header_text = " ".join(part for part in header_lines if part)
+                codigo_matches = list(_CODIGO_BLOCK_RE.finditer(header_text))
+                if codigo_matches:
+                    raw_name = header_text[: codigo_matches[-1].start()]
+                    item_name = re.sub(r"\s+", " ", raw_name).strip()
+                    if item_name:
+                        item = {
+                            "item_name": item_name,
+                            "quantity": qtde_match.group(1).strip(),
+                            "unit": qtde_match.group(2).strip(),
+                            "unit_price": qtde_match.group(3).strip(),
+                        }
+                        items.append(item)
+                        print_verbose(f"[INFO] Item {len(items)}: {item['item_name'][:50]}")
+            header_lines = None
+            continue
+
+        if _VL_TOTAL_SUFFIX_RE.search(line):
+            header_lines = [_VL_TOTAL_SUFFIX_RE.sub("", line).strip()]
+            continue
+
+        if header_lines is not None:
+            header_lines.append(line)
+
     print_verbose(f"[INFO] Total items extracted: {len(items)}")
     return items
 
