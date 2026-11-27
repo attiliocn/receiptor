@@ -105,4 +105,20 @@ def test_extract_receipt_summary_rede_krill_without_valor_total_line(fixtures_di
     assert summary["total_value"] == pytest.approx(584.42)
 
 
+@pytest.mark.integration
+def test_process_and_verify_rede_krill_receipt(fixtures_dir: Path, temp_output_csv: Path) -> None:
+    pdf_path = fixtures_dir / "pdfs" / "rede_krill.pdf"
+
+    df = process_receipt(str(pdf_path), str(temp_output_csv))
+    result = verify_csv_against_pdf(temp_output_csv, pdf_path)
+
+    assert len(df) == 43
+    assert result.passed is True
+    assert result.pdf_item_count == 43
+    assert result.csv_item_count == 43
+    assert result.pdf_total_value == pytest.approx(584.42)
+    assert result.csv_total_value == pytest.approx(584.42)
+    assert result.errors == []
+
+
 

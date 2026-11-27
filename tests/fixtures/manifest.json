@@ -25,10 +25,10 @@
       "path": "tests/fixtures/text/mixed_case_item.txt",
       "type": "text",
       "expected": {
-        "status": "known_issue",
+        "status": "pass",
         "minimum_items": 1
       },
-      "notes": "Current regex expects item names to start in uppercase and may miss this"
+      "notes": "Mixed-case item name — previously a known issue, now passes"
     },
     {
       "id": "has_comma_prod_name",
@@ -45,10 +45,10 @@
       "path": "tests/fixtures/pdfs/rede_krill.pdf",
       "type": "pdf",
       "expected": {
-        "status": "known_issue",
+        "status": "pass",
         "minimum_items": 43
       },
-      "notes": "Most item names contain lowercase unit suffixes (e.g. 1kg, 500g, 220ml), causing extraction to miss 39 of 43 items; also omits 'Valor total R$' and only prints 'Valor a pagar R$'"
+      "notes": "Item names contain lowercase unit suffixes (e.g. 1kg, 500g, 220ml) and receipt omits 'Valor total R$' (only 'Valor a pagar R$') — previously a known issue, now passes"
     }
   ]
 }

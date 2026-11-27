@@ -87,7 +87,7 @@ def extract_items(text: str) -> List[Dict[str, str]]:
     # Qtde.:XXX UN: YY Vl. Unit.: ZZ,ZZ ...
     # Note: Unit can be UN, KG, or UN0001, UN0002, etc.
     
-    item_pattern = r'(?:^|\n)([A-Z][A-Z0-9 /\.,%]+?)\s+\(Código:.*?\)\s+Vl\.\s+Total\s*\n\s*Qtde\.:([\d,\.]+)\s+UN:\s*([A-Z0-9]+)\s+Vl\.\s+Unit\.:\s*([\d,\.]+)'
+    item_pattern = r'(?:^|\n)([A-Za-z][A-Za-z0-9 /\.,%]+?)\s+\(Código:.*?\)\s+Vl\.\s+Total\s*\n\s*Qtde\.:([\d,\.]+)\s+UN:\s*([A-Z0-9]+)\s+Vl\.\s+Unit\.:\s*([\d,\.]+)'
     
     matches = re.finditer(item_pattern, text, re.MULTILINE)
     
