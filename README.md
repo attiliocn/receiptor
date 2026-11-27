@@ -1,5 +1,16 @@
 # receiptor
-A parser for brazillian NFe written in Python
+
+A Python parser and verifier for Brazilian NFC-e (SEFAZ-SP) supermarket receipts exported as PDF.
+
+## Repository Map
+
+- `receiptor/receiptor.py` — core PDF text extraction, anchor-based item parser, receipt metadata & summary extraction, CSV/TXT report generation, verification against PDF totals, and batch CLI (`main()`).
+- `receiptor/__init__.py` — public package exports.
+- `tests/unit/` — isolated unit tests (`convert_to_float`, `extract_items`, `extract_receipt_metadata`, `create_dataframe`, `validate_dataframe`, `verify_csv_against_pdf`).
+- `tests/integration/` — end-to-end pipeline and verification tests using real PDF fixtures.
+- `tests/cli/` — command-line interface tests (single file, batch cwd/directory, `--output-dir`, `--quiet`, error handling).
+- `tests/fixtures/` — real PDF and text fixtures registered in `tests/fixtures/manifest.json`.
+- `pyproject.toml` — package metadata, dependencies (`pdfplumber`, `pandas`, `numpy`), `receiptor` console script entry point, and `pytest` configuration.
 
 ## Usage
 
@@ -24,10 +35,27 @@ receiptor --quiet
 ```
 
 For each PDF, `receiptor` writes:
-- `<name>.csv` — extracted items (`;` delimiter, UTF-8 with BOM) with columns: `item_name`, `quantity`, `unit`, `unit_price`, `quantity_float`, `unit_price_float`, `total_price_float`, `issue_date`, `issue_month`, `store_name`, `cnpj`, `city`, `state`.
+- `<name>.csv` — semicolon-delimited (`;`), UTF-8 with BOM (`utf-8-sig`) for Excel compatibility, with columns in order:
+  1. `item_name`
+  2. `quantity`
+  3. `unit`
+  4. `unit_price`
+  5. `quantity_float`
+  6. `unit_price_float`
+  7. `total_price_float` (`quantity_float * unit_price_float`, rounded to 2 decimal places via `ROUND_HALF_UP`)
+  8. `issue_date` (`YYYY-MM-DD`, extracted from `Emissão:`)
+  9. `issue_month` (`YYYY-MM`)
+  10. `store_name`
+  11. `cnpj`
+  12. `city`
+  13. `state`
 - `<name>.txt` — verification report, extraction/validation log, and full item table.
 
-After extracting each file, `receiptor` automatically verifies the CSV against the PDF's consolidated `Qtd. total de itens` and `Valor total R$` / `Valor a pagar R$`, printing a compact `[OK]` / `[FAIL]` line per receipt and an end-of-run summary listing any issues detected (exiting with status `1` if any receipt fails).
+## Parsing & Verification Rules
+
+- **Anchor-based item extraction:** `extract_items()` anchors each item block on the fixed SEFAZ NFC-e template markers—starting on lines ending with `Vl. Total`, joining any wrapped continuation lines (long names or split `(Código: ...)` blocks), and closing on `Qtde.: <qty> UN: <unit> Vl. Unit.: <price>`. Everything before `(Código:` becomes `item_name` without character whitelisting.
+- **Metadata extraction:** `extract_receipt_metadata()` reads `store_name` above `CNPJ:` (filtering browser print headers/URLs), joins wrapped address lines below `CNPJ:` to extract `city` and 2-letter `state`, and parses `Emissão: DD/MM/YYYY` into `issue_date` and `issue_month`.
+- **Automatic verification:** After writing each CSV, the CLI runs `verify_csv_against_pdf()` to compare CSV row count against `Qtd. total de itens` and the rounded sum of line totals against `Valor total R$` (falling back to `Valor a pagar R$` when no discount line exists, within `R$ 0.02` tolerance). The CLI prints a `[OK]` / `[FAIL]` line per receipt plus an end-of-run summary listing all failures, exiting with status `1` if any receipt fails.
 
 ## Testing
 
