@@ -24,7 +24,7 @@ receiptor --quiet
 ```
 
 For each PDF, `receiptor` writes:
-- `<name>.csv` — extracted items (`;` delimiter, UTF-8 with BOM).
+- `<name>.csv` — extracted items (`;` delimiter, UTF-8 with BOM) with columns: `item_name`, `quantity`, `unit`, `unit_price`, `quantity_float`, `unit_price_float`, `total_price_float`, `issue_date`, `issue_month`, `store_name`, `cnpj`, `city`, `state`.
 - `<name>.txt` — verification report, extraction/validation log, and full item table.
 
 After extracting each file, `receiptor` automatically verifies the CSV against the PDF's consolidated `Qtd. total de itens` and `Valor total R$` / `Valor a pagar R$`, printing a compact `[OK]` / `[FAIL]` line per receipt and an end-of-run summary listing any issues detected (exiting with status `1` if any receipt fails).

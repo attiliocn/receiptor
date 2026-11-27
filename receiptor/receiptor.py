@@ -75,6 +75,80 @@ _QTDE_LINE_RE = re.compile(
 )
 _VL_TOTAL_SUFFIX_RE = re.compile(r"\s+Vl\.\s+Total\s*$")
 _CODIGO_BLOCK_RE = re.compile(r"\(Código:[^)]*\)")
+_CNPJ_RE = re.compile(r"CNPJ\s*:\s*([\d./-]+)", re.IGNORECASE)
+_EMISSAO_DATE_RE = re.compile(r"Emiss[aã]o\s*:\s*(\d{2})/(\d{2})/(\d{4})", re.IGNORECASE)
+_PRINT_HEADER_NOISE_RE = re.compile(
+    r"(?:https?://|^(?:DOCUMENTO\s+AUXILIAR|Consulta\s+Resumida|Data/Hora:))",
+    re.IGNORECASE,
+)
+
+
+def extract_receipt_metadata(text: str) -> Dict[str, str]:
+    """
+    Extract receipt-level metadata from NFCe text.
+
+    Extracts:
+    - issue_date: ISO date "YYYY-MM-DD" from "Emissão: DD/MM/YYYY ..."
+    - issue_month: "YYYY-MM" derived from issue_date
+    - store_name: Store legal/display name from the header line(s) above "CNPJ:"
+    - cnpj: Formatted CNPJ string (e.g. "21.010.503/0022-42")
+    - city: City name from the comma-separated address block below "CNPJ:"
+    - state: Two-letter Brazilian state code (UF) from the address block
+
+    Missing fields default to empty strings.
+    """
+    metadata: Dict[str, str] = {
+        "issue_date": "",
+        "issue_month": "",
+        "store_name": "",
+        "cnpj": "",
+        "city": "",
+        "state": "",
+    }
+
+    lines = text.splitlines()
+    header_lines: List[str] = []
+    for raw_line in lines:
+        if _VL_TOTAL_SUFFIX_RE.search(raw_line):
+            break
+        header_lines.append(raw_line.strip())
+
+    cnpj_idx: Optional[int] = None
+    for idx, line in enumerate(header_lines):
+        match = _CNPJ_RE.search(line)
+        if match:
+            metadata["cnpj"] = match.group(1).strip()
+            cnpj_idx = idx
+            break
+
+    if cnpj_idx is None:
+        fallback_cnpj = _CNPJ_RE.search(text)
+        if fallback_cnpj:
+            metadata["cnpj"] = fallback_cnpj.group(1).strip()
+    else:
+        name_lines = [
+            line
+            for line in header_lines[:cnpj_idx]
+            if line and not _PRINT_HEADER_NOISE_RE.search(line)
+        ]
+        if name_lines:
+            metadata["store_name"] = re.sub(r"\s+", " ", " ".join(name_lines)).strip()
+
+        address_lines = [line for line in header_lines[cnpj_idx + 1 :] if line]
+        if address_lines:
+            address_text = " ".join(address_lines)
+            parts = [part.strip() for part in address_text.split(",") if part.strip()]
+            if len(parts) >= 2 and re.fullmatch(r"[A-Za-z]{2}", parts[-1]):
+                metadata["state"] = parts[-1].upper()
+                metadata["city"] = re.sub(r"\s+", " ", parts[-2]).strip()
+
+    emissao_match = _EMISSAO_DATE_RE.search(text)
+    if emissao_match:
+        day, month, year = emissao_match.groups()
+        metadata["issue_date"] = f"{year}-{month}-{day}"
+        metadata["issue_month"] = f"{year}-{month}"
+
+    return metadata
 
 
 def extract_items(text: str) -> List[Dict[str, str]]:
@@ -167,15 +241,31 @@ def convert_to_float(value: str) -> float:
         return np.nan
 
 
-def create_dataframe(items: List[Dict[str, str]]) -> pd.DataFrame:
+def _compute_line_total(qty: float, price: float) -> float:
+    """Compute a single item line total rounded to 2 decimal places (ROUND_HALF_UP)."""
+    if pd.isna(qty) or pd.isna(price):
+        return np.nan
+    total = (Decimal(str(qty)) * Decimal(str(price))).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+    return float(total)
+
+
+def create_dataframe(
+    items: List[Dict[str, str]],
+    metadata: Optional[Dict[str, str]] = None,
+) -> pd.DataFrame:
     """
-    Create a pandas DataFrame from items list with proper type conversions.
+    Create a pandas DataFrame from items list with proper type conversions
+    and receipt-level metadata columns.
     
     Args:
         items: List of item dictionaries
+        metadata: Optional receipt-level metadata dictionary (issue_date,
+            issue_month, store_name, cnpj, city, state)
         
     Returns:
-        DataFrame with item information
+        DataFrame with item and receipt metadata information
     """
     print("[INFO] Creating DataFrame")
     
@@ -206,9 +296,34 @@ def create_dataframe(items: List[Dict[str, str]]) -> pd.DataFrame:
     df['unit_price_float'] = df['unit_price'].apply(convert_to_float)
     successful_price = df['unit_price_float'].notna().sum()
     print(f"[INFO] Successfully converted {successful_price}/{len(df)} unit_price values")
+
+    # Compute per-line total price (commercial half-up rounding to 2 decimals)
+    df['total_price_float'] = [
+        _compute_line_total(qty, price)
+        for qty, price in zip(df['quantity_float'], df['unit_price_float'])
+    ]
+
+    # Attach receipt-level metadata columns (repeated per row for consolidation)
+    meta = metadata or {}
+    for col in ('issue_date', 'issue_month', 'store_name', 'cnpj', 'city', 'state'):
+        df[col] = str(meta.get(col, '') or '')
     
     # Verify column order and types
-    columns_order = ['item_name', 'quantity', 'unit', 'unit_price', 'quantity_float', 'unit_price_float']
+    columns_order = [
+        'item_name',
+        'quantity',
+        'unit',
+        'unit_price',
+        'quantity_float',
+        'unit_price_float',
+        'total_price_float',
+        'issue_date',
+        'issue_month',
+        'store_name',
+        'cnpj',
+        'city',
+        'state',
+    ]
     df = df[columns_order]
     
     print(f"[INFO] DataFrame created with {len(df)} rows and {len(df.columns)} columns")
@@ -536,11 +651,12 @@ def process_receipt(
     # Step 1: Extract text from PDF
     text = extract_text_from_pdf(pdf_path)
     
-    # Step 2: Extract items
+    # Step 2: Extract items and receipt metadata
     items = extract_items(text)
+    metadata = extract_receipt_metadata(text)
     
     # Step 3: Create DataFrame
-    df = create_dataframe(items)
+    df = create_dataframe(items, metadata=metadata)
     
     # Step 4: Validate data
     if validate and not df.empty:

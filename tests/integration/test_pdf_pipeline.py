@@ -32,14 +32,27 @@ def test_process_receipt_creates_output_and_columns(fixtures_dir: Path, temp_out
     assert isinstance(df, pd.DataFrame)
     assert not df.empty
     assert temp_output_csv.exists()
-    assert {
+    assert list(df.columns) == [
         "item_name",
         "quantity",
         "unit",
         "unit_price",
         "quantity_float",
         "unit_price_float",
-    }.issubset(df.columns)
+        "total_price_float",
+        "issue_date",
+        "issue_month",
+        "store_name",
+        "cnpj",
+        "city",
+        "state",
+    ]
+    assert (df["store_name"] == "SUPERMERCADO JARDIM PARAISO LTDA").all()
+    assert (df["cnpj"] == "43.248.513/0001-29").all()
+    assert (df["city"] == "ITAPIRA").all()
+    assert (df["state"] == "SP").all()
+    assert df["issue_date"].str.fullmatch(r"\d{4}-\d{2}-\d{2}").all()
+    assert df["issue_month"].str.fullmatch(r"\d{4}-\d{2}").all()
 
 
 @pytest.mark.integration
@@ -113,6 +126,13 @@ def test_process_and_verify_rede_krill_receipt(fixtures_dir: Path, temp_output_c
     result = verify_csv_against_pdf(temp_output_csv, pdf_path)
 
     assert len(df) == 43
+    assert df["total_price_float"].sum() == pytest.approx(584.42)
+    assert (df["issue_date"] == "2026-11-03").all()
+    assert (df["issue_month"] == "2026-11").all()
+    assert (df["store_name"] == "REDE KRILL SUPERMERCADOS LTDA").all()
+    assert (df["cnpj"] == "21.010.503/0022-42").all()
+    assert (df["city"] == "SAO SEBASTIAO").all()
+    assert (df["state"] == "SP").all()
     assert result.passed is True
     assert result.pdf_item_count == 43
     assert result.csv_item_count == 43
